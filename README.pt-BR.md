@@ -52,6 +52,13 @@ As preferências ficam salvas em `defaults` (`br.com.kogut.kandela`). Na
 primeira abertura, o Kandela copia as que o `km-dimmer` tinha guardado em
 `br.com.kogut.km-dimmer`.
 
+## Testes
+
+As regras que não precisam de tela (que janela fica acesa, que monitor está em tela
+cheia, a recuperação quando um overlay cai acima da janela em foco) ficam em
+`Sources/KandelaCore` e são testadas com `swift test`. No Kommand, todo merge no main
+precisa passar no `./build.sh` sem aviso do compilador e depois no `swift test`.
+
 ## Ícone
 
 A marca são dois retângulos arredondados lado a lado: à esquerda uma janela de

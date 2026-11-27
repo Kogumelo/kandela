@@ -52,6 +52,13 @@ Preferences are stored in `defaults` (`br.com.kogut.kandela`). On first
 launch, Kandela copies the ones `km-dimmer` had stored in
 `br.com.kogut.km-dimmer`.
 
+## Tests
+
+The rules that need no screen (which window stays lit, which display is in full
+screen, the recovery when an overlay lands above the focused window) live in
+`Sources/KandelaCore` and are tested with `swift test`. In Kommand, every merge into
+main must pass `./build.sh` with no compiler warning and then `swift test`.
+
 ## Icon
 
 The mark is two rounded rectangles side by side: on the left a background
