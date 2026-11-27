@@ -28,7 +28,7 @@ git diff --quiet HEAD 2>/dev/null || commit="$commit-dirty"
     -c "Add :KandelaCommit string $commit" "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # rebuilt by Tools/make-icon.swift
 cp -R Resources/*.lproj "$APP/Contents/Resources/"
-swiftc -O Sources/main.swift -o "$APP/Contents/MacOS/Kandela"
+swiftc -O Sources/main.swift Sources/KandelaCore/*.swift -o "$APP/Contents/MacOS/Kandela"
 codesign --force --sign - "$APP"
 
 echo "OK: $PWD/$APP ($commit)"

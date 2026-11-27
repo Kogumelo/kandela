@@ -183,9 +183,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Moves the overlays right below the window of the frontmost app.
     private func updateOrdering(force: Bool) {
         guard enabled else { return }
-        guard let list = CGWindowListCopyWindowInfo(
+        guard let raw = CGWindowListCopyWindowInfo(
                 [.optionOnScreenOnly],
                 kCGNullWindowID) as? [[String: Any]] else { return }
+        let list = raw.map(WindowInfo.init)
 
         let myPID = pid_t(ProcessInfo.processInfo.processIdentifier)
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -193,10 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Display frames in CG coordinates (origin at the top left of the main display),
         // in the same order as `overlays`.
         let mainHeight = NSScreen.screens.first?.frame.height ?? 0
-        let displayRects = NSScreen.screens.map {
-            CGRect(x: $0.frame.minX, y: mainHeight - $0.frame.maxY,
-                   width: $0.frame.width, height: $0.frame.height)
-        }
+        let displayRects = NSScreen.screens.map { cgRect(ofScreenFrame: $0.frame, mainHeight: mainHeight) }
 
         // A display showing a full-screen Space has nothing behind the app to dim, and the
         // overlay, which joins those Spaces as an auxiliary window, is drawn above the app
@@ -205,39 +203,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // does: Finder's desktop window is on screen on a regular Space and absent on a
         // full-screen one. Until that window has been seen (desktop disabled, Finder not
         // running), no display is treated as full screen.
-        let desktopLevel = Int(CGWindowLevelForKey(.desktopIconWindow))
-        var desktops: [CGRect] = []
-        for info in list where (info[kCGWindowLayer as String] as? NSNumber)?.intValue == desktopLevel
-                            && info[kCGWindowOwnerName as String] as? String == "Finder" {
-            if let b = info[kCGWindowBounds as String] as? [String: Any],
-               let rect = CGRect(dictionaryRepresentation: b as CFDictionary) { desktops.append(rect) }
-        }
+        let desktops = desktopRects(in: list, desktopLevel: Int(CGWindowLevelForKey(.desktopIconWindow)))
         if !desktops.isEmpty { sawDesktop = true }
-        var covered: Set<Int> = []
-        if sawDesktop {
-            for (i, d) in displayRects.enumerated()
-            where !desktops.contains(where: { $0.contains(CGPoint(x: d.midX, y: d.midY)) }) {
-                covered.insert(i)
-            }
-        }
+        let covered = coveredDisplays(displayRects, desktops: desktops, sawDesktop: sawDesktop)
 
-        // The list is ordered front to back.
-        var target: CGWindowID = 0
-        for info in list {
-            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-                  let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  pid != myPID,
-                  let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
-            else { continue }
-            if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue,
-               alpha == 0 { continue }                       // invisible windows
-            if let b = info[kCGWindowBounds as String] as? [String: Any],
-               let rect = CGRect(dictionaryRepresentation: b as CFDictionary),
-               rect.width < 50 || rect.height < 50 { continue } // tiny helper windows
-            if let frontPID, pid != frontPID { continue }    // only the focused app's windows
-            target = num          // without appMode: the frontmost one, then stop;
-            if !appMode { break } // with appMode: keep going to the app's rearmost one
-        }
+        let target = targetWindow(in: list, myPID: myPID, frontPID: frontPID, appMode: appMode)
 
         if target == 0 {          // nothing focused (e.g. the desktop) → don't dim
             if lastTarget != 0 || force {
@@ -252,12 +222,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // with the target unchanged. A window can also go bad and stop obeying the order,
         // landing above the target every time, until it is replaced: order it again, then
         // replace it, and if even that fails take it away, since no dimming beats a dark screen.
-        let misplaced = target == lastTarget && overlayIsAbove(target, in: list)
+        let mine = Set(overlays.map { CGWindowID($0.windowNumber) })
+        let misplaced = target == lastTarget && overlayIsAbove(target, overlays: mine, in: list)
         misplacedTicks = misplaced ? misplacedTicks + 1 : 0
-        if misplacedTicks == 2 {
+        switch misplacedRecovery(afterTicks: misplacedTicks) {
+        case .reorder: break
+        case .rebuild:
             buildOverlays()
             applyIntensity(animated: false)
-        } else if misplacedTicks > 2 {
+        case .hide:
             overlays.forEach { $0.orderOut(nil) }
             return
         }
@@ -270,17 +243,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Whether any overlay comes before `target` in the window list, which is ordered front to back.
-    private func overlayIsAbove(_ target: CGWindowID, in list: [[String: Any]]) -> Bool {
-        let mine = Set(overlays.map { CGWindowID($0.windowNumber) })
-        for info in list {
-            guard let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
-            if num == target { return false }
-            if mine.contains(num) { return true }
-        }
-        return false
-    }
-
     /// Until 2026-10-11 the app was called km-dimmer, with bundle id `br.com.kogut.km-dimmer`.
     /// Preferences are stored per bundle id; on the first launch under the new id, copy the
     /// old ones over. The old domain is left untouched.
@@ -288,8 +250,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !defaults.bool(forKey: PrefKey.migratedFromOldName) else { return }
         defer { defaults.set(true, forKey: PrefKey.migratedFromOldName) }
         guard let old = defaults.persistentDomain(forName: "br.com.kogut.km-dimmer") else { return }
-        for key in [PrefKey.enabled, PrefKey.intensity, PrefKey.appMode] where defaults.object(forKey: key) == nil {
-            if let value = old[key] { defaults.set(value, forKey: key) }
+        let keys = [PrefKey.enabled, PrefKey.intensity, PrefKey.appMode]
+        for (key, value) in preferencesToMigrate(from: old, keys: keys, isSet: { defaults.object(forKey: $0) != nil }) {
+            defaults.set(value, forKey: key)
         }
     }
 
@@ -319,11 +282,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
-        for pct in [20, 35, 50, 65, 80] {
+        for pct in intensityPercents {
             let mi = NSMenuItem(title: "\(pct)%", action: #selector(setIntensity(_:)), keyEquivalent: "")
             mi.target = self
             mi.tag = pct
-            mi.state = Int((intensity * 100).rounded()) == pct ? .on : .off
+            mi.state = intensityPercent(intensity) == pct ? .on : .off
             menu.addItem(mi)
         }
 
@@ -359,7 +322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func setIntensity(_ sender: NSMenuItem) {
-        intensity = Double(sender.tag) / 100.0
+        intensity = intensityValue(percent: sender.tag)
         applyIntensity(animated: true)
         updateOrdering(force: true)
     }
